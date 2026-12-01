@@ -11,8 +11,8 @@ Design notes:
   - HTML template + click strategy borrowed from Boterdrop-Solver:
     minimal host page that loads the CF api.js, plus a CSS shrink
     hack on the .cf-turnstile div so click coordinates land on the
-    invisible-mode hit area predictably. Persistent click loop until
-    cf-turnstile-response is filled.
+    invisible-mode hit area predictably. Completion is callback-driven
+    and clicks are paced instead of repeatedly hammering the widget.
   - Single warm browser, persistent profile. Solves are serialised
     per-sitekey (CF escalates difficulty when the same sitekey is hit by
     concurrent tabs of one profile); different keys run in parallel up to
@@ -303,6 +303,12 @@ _HOST_HTML = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>.</title>
+<script>
+window.__tsToken = '';
+window.__tsSolved = function(token) { window.__tsToken = token || ''; };
+window.__tsExpired = function() { window.__tsToken = ''; };
+window.__tsError = function() { window.__tsToken = ''; };
+</script>
 <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback" async defer></script>
 </head>
 <body>
@@ -342,13 +348,14 @@ async def _turnstile_on_page(page, sitekey: str, siteurl: str, req_id: str,
         f'<div class="cf-turnstile" style="background:white;" data-sitekey="{_attr(sitekey)}"'
         + (f' data-action="{_attr(action)}"' if action else "")
         + (f' data-cdata="{_attr(cdata)}"' if cdata else "")
-        + "></div>"
+        + ' data-callback="__tsSolved" data-expired-callback="__tsExpired"'
+        + ' data-error-callback="__tsError"></div>'
     )
     body = _HOST_HTML.replace("__WIDGET__", widget_div)
 
     await page.route(target, lambda route: route.fulfill(
         body=body, status=200, content_type="text/html; charset=utf-8"))
-    await page.goto(target)
+    await page.goto(target, wait_until="domcontentloaded")
     _step(req_id, f"route intercepted {target}")
 
     # CSS hack from Boterdrop — narrowing the cf-turnstile div makes
@@ -361,21 +368,54 @@ async def _turnstile_on_page(page, sitekey: str, siteurl: str, req_id: str,
         pass
 
     deadline = t0 + timeout
-    poll = 0.3
-    while loop.time() < deadline:
+
+    async def paced_clicks() -> None:
+        widget = page.locator("//div[@class='cf-turnstile']")
+        # CF mounts its iframe asynchronously; avoid clicking the empty host div.
         try:
-            value = await page.input_value("[name=cf-turnstile-response]", timeout=400)
+            await page.locator(
+                'iframe[src*="challenges.cloudflare.com"]'
+            ).first.wait_for(state="visible", timeout=3_000)
         except Exception:
-            value = None
+            pass
+        for _ in range(4):
+            if loop.time() >= deadline:
+                return
+            try:
+                value = await page.evaluate(
+                    """() => window.__tsToken ||
+                    (document.querySelector('[name="cf-turnstile-response"]') || {}).value || ''"""
+                )
+                if value:
+                    return
+                await widget.click(timeout=1_200)
+            except Exception:
+                pass
+            await asyncio.sleep(4.0)
+
+    click_task = asyncio.create_task(paced_clicks())
+    try:
+        remaining_ms = max(1, int((deadline - loop.time()) * 1000))
+        await page.wait_for_function(
+            """() => Boolean(window.__tsToken ||
+            (document.querySelector('[name="cf-turnstile-response"]') || {}).value)""",
+            timeout=remaining_ms,
+        )
+        value = await page.evaluate(
+            """() => window.__tsToken ||
+            (document.querySelector('[name="cf-turnstile-response"]') || {}).value || ''"""
+        )
         if value:
             _step(req_id, f"token obtained ({loop.time() - t0:.1f}s)")
             return value
-        # Click the parent div to coax invisible widgets into firing.
-        try:
-            await page.locator("//div[@class='cf-turnstile']").click(timeout=400)
-        except Exception:
-            pass
-        await asyncio.sleep(poll)
+    except Exception as exc:
+        if loop.time() < deadline:
+            raise
+        raise TimeoutError(f"turnstile timeout after {timeout}s") from exc
+    finally:
+        click_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await click_task
 
     raise TimeoutError(f"turnstile timeout after {timeout}s")
 
